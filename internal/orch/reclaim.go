@@ -30,7 +30,8 @@ import (
 //     a PR exists for its branch. Anything that could still be read/written within
 //     an active objective — the live manager's checkout, a not-yet-published
 //     worker checkout, a checkout a pending dependent will inherit, or a
-//     shared/pr_branch checkout — is left alone.
+//     shared/pr_branch checkout — is left alone, except idle open-PR branches
+//     may have regenerable build output removed.
 //
 // It runs under a TryLock so overlapping ticks don't pile up, and is idempotent:
 // already-archived workspaces are skipped, so each dir is removed at most once.
@@ -97,9 +98,11 @@ func (o *Orchestrator) ReclaimWorkspaces(ctx context.Context) {
 // to the PR, so a terminal PR's branch has nothing unpushed to lose. This is the
 // exact disk-full incident: a closed PR's multi-GB pr_branch checkout sat on the
 // orch host for hours because the objective stayed active. An OPEN PR's checkout
-// is kept (a new follow-up may reuse it). pr_branch reclaim is PATH-aware: many
-// workspace rows across re-preps share one dir, so a dir a live session still
-// occupies is never yanked. Shared/scratch checkouts are never reclaimed here.
+// is kept (a new follow-up may reuse it), but its regenerable build output is
+// pruned while idle so open PRs do not pin multi-GB target dirs until merge.
+// pr_branch reclaim is PATH-aware: many workspace rows across re-preps share one
+// dir, so a dir a live session still occupies is never yanked or build-pruned.
+// Shared/scratch checkouts are never reclaimed here.
 func (o *Orchestrator) reclaimSpentCheckouts(ctx context.Context, obj *model.Objective, sessions []*model.Session, wss []*model.Workspace, inUse map[string]bool) {
 	// Branches/sessions a PR has already been published from — the signal that an
 	// isolated worker checkout has served its purpose.
@@ -185,7 +188,13 @@ func (o *Orchestrator) reclaimSpentCheckouts(ctx context.Context, obj *model.Obj
 			// (checkoutHasUnmergedCommits is deliberately NOT used here: a pr_branch's
 			// BaseSHA is the pre-follow-up PR head, so it reads "has commits" after any
 			// successful pushed follow-up — the terminal-PR gate is the safe signal.)
-			if ws.BranchName == "" || !terminalPRBranch[ws.BranchName] {
+			if ws.BranchName == "" {
+				continue
+			}
+			if !terminalPRBranch[ws.BranchName] {
+				if ws.Path != "" && !inUsePaths[ws.Path] {
+					o.pruneWorkspaceBuildOutput(ctx, ws)
+				}
 				continue
 			}
 			if inUsePaths[ws.Path] {
@@ -194,6 +203,32 @@ func (o *Orchestrator) reclaimSpentCheckouts(ctx context.Context, obj *model.Obj
 			o.reclaimWorkspace(ctx, ws)
 		}
 	}
+}
+
+// pruneWorkspaceBuildOutput removes regenerable heavyweight build output while
+// leaving the checkout itself ready for a future PR follow-up. The branch, .git
+// state, working tree edits, and repo-local memory remain intact; a later
+// follow-up just rebuilds target/ as needed.
+func (o *Orchestrator) pruneWorkspaceBuildOutput(ctx context.Context, ws *model.Workspace) {
+	if ws.Status != model.WorkspaceReady && ws.Status != model.WorkspaceFailed {
+		return
+	}
+	if ws.Path == "" || ws.TargetID == "" {
+		return
+	}
+	tgt, err := o.st.GetTarget(ws.TargetID)
+	if err != nil {
+		return
+	}
+	ex := agent.NewExecutor(tgt)
+	script := fmt.Sprintf(`if [ -d %q/target ]; then rm -rf %q/target && echo target; fi`, ws.Path, ws.Path)
+	out, err := exec.RunCapture(ctx, ex, exec.Command{Name: "sh", Args: []string{"-c", script}})
+	if err != nil || strings.TrimSpace(out) == "" {
+		return
+	}
+	o.audit(ws.ObjectiveID, ws.SessionID, "workspace_build_pruned",
+		"removed build output from retained checkout "+ws.Path,
+		model.JSONMap{"workspace_id": ws.ID, "target_id": ws.TargetID, "path": ws.Path + "/target"})
 }
 
 // checkoutHasUnmergedCommits reports whether ws's branch has commits beyond the
