@@ -144,9 +144,10 @@ func TestSetTargetDisk_RoundTripAndGate(t *testing.T) {
 // A pr_branch checkout whose PR is terminal (merged/closed) is reclaimed even
 // while its objective stays ACTIVE — the disk-full incident, where a closed PR's
 // multi-GB checkout sat on the orch host for hours. An OPEN PR's checkout is kept
-// (a future follow-up may reuse it), and a checkout whose dir a LIVE session
-// still occupies is kept (path-aware, including a finished row that shares a dir
-// with a still-running follow-up).
+// (a future follow-up may reuse it), but its regenerable target/ build dir is
+// pruned while idle. A checkout whose dir a LIVE session still occupies is kept
+// fully intact (path-aware, including a finished row that shares a dir with a
+// still-running follow-up).
 func TestReclaimWorkspaces_ClosedPRBranchCheckout(t *testing.T) {
 	o, st := newTestOrch(t)
 	tgt := addTarget(t, st, "local", model.TargetLocal, 4)
@@ -194,11 +195,19 @@ func TestReclaimWorkspaces_ClosedPRBranchCheckout(t *testing.T) {
 	pr(2, "orcha/pr-merged", model.PRMerged)
 	// Kept: open PR — a future follow-up may reuse the checkout.
 	openPath := mkdir("open")
+	openTarget := filepath.Join(openPath, "target")
+	if err := os.MkdirAll(openTarget, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	openWS := row(openPath, "orcha/pr-open", model.SessionSucceeded)
 	pr(3, "orcha/pr-open", model.PROpen)
 	// Kept (path-aware): closed PR, but two rows share one dir and one follow-up is
 	// still running on it — the finished row must NOT reclaim the shared dir.
 	sharedPath := mkdir("shared")
+	sharedTarget := filepath.Join(sharedPath, "target")
+	if err := os.MkdirAll(sharedTarget, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	sharedDone := row(sharedPath, "orcha/pr-shared", model.SessionSucceeded)
 	_ = row(sharedPath, "orcha/pr-shared", model.SessionRunning)
 	pr(4, "orcha/pr-shared", model.PRClosed)
@@ -226,6 +235,12 @@ func TestReclaimWorkspaces_ClosedPRBranchCheckout(t *testing.T) {
 		if ws, _ := st.GetWorkspace(kept.id); ws.Status != model.WorkspaceReady {
 			t.Fatalf("%s workspace must stay ready, got %s", name, ws.Status)
 		}
+	}
+	if _, err := os.Stat(openTarget); !os.IsNotExist(err) {
+		t.Fatalf("idle open PR target dir should be pruned, stat err=%v", err)
+	}
+	if _, err := os.Stat(sharedTarget); err != nil {
+		t.Fatalf("live shared PR target dir must be kept, stat err=%v", err)
 	}
 }
 
