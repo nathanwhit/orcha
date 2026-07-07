@@ -147,7 +147,7 @@ func (o *Orchestrator) buildSpec(sess *model.Session, ws *model.Workspace, tgt *
 		spec.PermissionMode = o.cfg.WorkerPermissionMode // shell so it can commit
 		spec.OneShot = true
 		if spec.Prompt != "" {
-			spec.Prompt = followupSystemPreamble + submoduleNote + o.scratchNote(sess, tgt) + completionInstruction + "\n\n" + spec.Prompt
+			spec.Prompt = followupSystemPreamble + benchmarkQuietNote + submoduleNote + o.scratchNote(sess, tgt) + completionInstruction + "\n\n" + spec.Prompt
 		}
 	// Adversarial reviewer spawned by the review gate (bound to a reviewed
 	// session): it gets the dedicated review surface (submit_review/create_note/
@@ -176,7 +176,7 @@ func (o *Orchestrator) buildSpec(sess *model.Session, ws *model.Workspace, tgt *
 		spec.PermissionMode = o.cfg.WorkerPermissionMode
 		spec.OneShot = true
 		if spec.Prompt != "" {
-			spec.Prompt = workerSystemPreamble + repoMemoryNote + submoduleNote + o.scratchNote(sess, tgt) + completionInstruction + "\n\n" + spec.Prompt
+			spec.Prompt = workerSystemPreamble + repoMemoryNote + benchmarkQuietNote + submoduleNote + o.scratchNote(sess, tgt) + completionInstruction + "\n\n" + spec.Prompt
 		}
 	}
 	return spec
@@ -214,6 +214,8 @@ var completionInstruction = "\n\nIMPORTANT — when you are completely finished 
 // checked out in their workspace: prep skips outsized submodules (e.g. a
 // web-platform-tests suite) to stay fast, so a task that needs one must init it.
 const submoduleNote = "\n\nLARGE SUBMODULES: a very large git submodule (e.g. a web-platform-tests suite) may NOT be checked out in your workspace — prep skips outsized ones to stay fast. If your task needs one, run `git submodule update --init <path>` to materialize it first."
+
+const benchmarkQuietNote = "\n\nBENCHMARK QUIET MODE: if you need accurate timed benchmark measurements, call the request_quiet_target orcha MCP tool immediately before the timed benchmark section. If it says other active sessions remain, wait and call it again; do NOT measure until it reports ready. Call release_quiet_target as soon as the timed measurement is finished, before analysis/reporting or other non-benchmark work, so the machine can run other sessions again."
 
 // followupSystemPreamble orients a PR follow-up agent. It must decide and act —
 // the orchestrator does not respond on its behalf.

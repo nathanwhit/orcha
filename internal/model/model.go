@@ -209,6 +209,7 @@ const (
 	LockPRBranch         LockKind = "pr_branch"
 	LockObjectiveManager LockKind = "objective_manager"
 	LockTargetSlot       LockKind = "target_slot"
+	LockTargetQuiet      LockKind = "target_quiet"
 )
 
 // ---------------------------------------------------------------------------

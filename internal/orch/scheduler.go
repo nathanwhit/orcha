@@ -9,6 +9,7 @@ import (
 
 // TargetRequest expresses the constraints used to pick a target.
 type TargetRequest struct {
+	SessionID      string
 	RequiredLabels []string
 	ProjectPath    string // for build/cache locality preference
 	PinnedTargetID string // explicit user pinning
@@ -47,6 +48,9 @@ func (o *Orchestrator) SelectTarget(req TargetRequest) (*model.Target, error) {
 				if !hasLabels(t, req.RequiredLabels) {
 					return nil, fmt.Errorf("%w: pinned target %s lacks required labels", ErrNoTarget, t.Name)
 				}
+				if o.quietLockedByOther(t.ID, req.SessionID) {
+					return nil, fmt.Errorf("%w: pinned target %s is quiet-reserved", ErrNoTarget, t.Name)
+				}
 				return t, nil
 			}
 		}
@@ -63,6 +67,9 @@ func (o *Orchestrator) SelectTarget(req TargetRequest) (*model.Target, error) {
 			continue
 		}
 		if !hasLabels(t, req.RequiredLabels) {
+			continue
+		}
+		if o.quietLockedByOther(t.ID, req.SessionID) {
 			continue
 		}
 		// Load gate: a saturated box stops accepting new work even with free slots,
@@ -190,6 +197,9 @@ func (o *Orchestrator) PlaceSession(sessionID string, req TargetRequest) (*model
 	}
 	if sess.Status.IsTerminal() {
 		return nil, fmt.Errorf("orch: cannot place terminal session %s", sessionID)
+	}
+	if req.SessionID == "" {
+		req.SessionID = sessionID
 	}
 	target, err := o.SelectTarget(req)
 	if err != nil {

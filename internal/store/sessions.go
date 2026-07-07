@@ -139,6 +139,20 @@ func (s *Store) CountActiveWorkerSessions() (int, error) {
 	return n, err
 }
 
+// CountActiveSessionsOnTarget counts live process-owning sessions on a target,
+// including managers. excludeSessionID lets a quiet-target requester ignore
+// itself while checking whether the rest of the machine is idle.
+func (s *Store) CountActiveSessionsOnTarget(targetID, excludeSessionID string) (int, error) {
+	var n int
+	err := s.db.QueryRow(
+		`SELECT COUNT(*) FROM sessions
+		 WHERE target_id = ? AND id <> ? AND status IN (?, ?)`,
+		targetID, excludeSessionID,
+		string(model.SessionStarting), string(model.SessionRunning),
+	).Scan(&n)
+	return n, err
+}
+
 func (s *Store) querySessions(q string, args ...any) ([]*model.Session, error) {
 	rows, err := s.db.Query(q, args...)
 	if err != nil {
