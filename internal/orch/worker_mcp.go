@@ -28,6 +28,8 @@ const (
 // decide). Mount it under "/wmcp/"; each worker connects to "/wmcp/<sessionID>".
 func (o *Orchestrator) WorkerMCPHandler() http.Handler {
 	return mcpServer(
+		o.toolRequestQuietTarget(),
+		o.toolReleaseQuietTarget(),
 		o.toolReportResult(),
 		o.toolCreateNote(),
 		o.toolAskUser(),
@@ -43,10 +45,69 @@ func (o *Orchestrator) FollowupMCPHandler() http.Handler {
 	return mcpServer(
 		o.toolUpdatePR(),
 		o.toolCommentPR(),
+		o.toolRequestQuietTarget(),
+		o.toolReleaseQuietTarget(),
 		o.toolCreateNote(),
 		o.toolAskUser(),
 		o.toolReportResult(),
 	)
+}
+
+func (o *Orchestrator) toolRequestQuietTarget() mcp.Tool {
+	return mcp.Tool{
+		Name: "request_quiet_target",
+		Description: "Reserve this session's current machine for a benchmark-quality quiet section. " +
+			"Call immediately before timed benchmarking. If it reports that other active sessions remain, " +
+			"do not benchmark yet; wait and call again. New sessions are blocked from this target while the reservation is pending/held.",
+		InputSchema: mcpObj(map[string]any{
+			"reason": map[string]any{"type": "string", "description": "short reason shown in audit logs, e.g. benchmark deno startup"},
+		}),
+		Handler: o.mcpRequestQuietTarget,
+	}
+}
+
+func (o *Orchestrator) toolReleaseQuietTarget() mcp.Tool {
+	return mcp.Tool{
+		Name: "release_quiet_target",
+		Description: "Release a quiet-target reservation after the timed benchmark section finishes. " +
+			"Call this before analysis, reporting, or any long non-benchmark work so other sessions can use the machine again.",
+		InputSchema: mcpObj(map[string]any{}),
+		Handler:     o.mcpReleaseQuietTarget,
+	}
+}
+
+func (o *Orchestrator) mcpRequestQuietTarget(ctx context.Context, args map[string]any) (string, error) {
+	id := mcp.SessionFromContext(ctx)
+	if id == "" {
+		return "", fmt.Errorf("no session bound to request")
+	}
+	res, err := o.RequestQuietTarget(id, mcp.StringArg(args, "reason"))
+	if err != nil {
+		return "", err
+	}
+	if !res.Ready {
+		return fmt.Sprintf(
+			"quiet target requested on %s, but %d other active session(s) are still running there. New sessions are now blocked from that target. Do not start the timed benchmark yet; wait and call request_quiet_target again.",
+			res.TargetName, res.ActivePeerRuns), nil
+	}
+	return fmt.Sprintf(
+		"quiet target ready on %s. No other active sessions are running there. Run the timed benchmark now, then call release_quiet_target as soon as measurement is complete.",
+		res.TargetName), nil
+}
+
+func (o *Orchestrator) mcpReleaseQuietTarget(ctx context.Context, _ map[string]any) (string, error) {
+	id := mcp.SessionFromContext(ctx)
+	if id == "" {
+		return "", fmt.Errorf("no session bound to request")
+	}
+	released, err := o.ReleaseQuietTarget(id)
+	if err != nil {
+		return "", err
+	}
+	if !released {
+		return "no quiet target reservation was held by this session.", nil
+	}
+	return "quiet target released; other sessions may be scheduled on this machine again.", nil
 }
 
 // toolReportResult builds the report_result tool. Workers (coding and follow-up)

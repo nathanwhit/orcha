@@ -714,6 +714,7 @@ func (o *Orchestrator) RecoverInterrupted() int {
 		o.audit("", "", "target_slots_reconciled", fmt.Sprintf("corrected %d target capacity counter(s)", n), nil)
 	}
 	sessions, err := o.st.RequeueInterruptedSessions()
+	o.SweepStaleQuietTargetLocks()
 	if err != nil || len(sessions) == 0 {
 		return 0
 	}

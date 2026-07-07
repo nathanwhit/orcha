@@ -87,7 +87,7 @@ func (o *Orchestrator) HealthCheckTarget(ctx context.Context, id string) error {
 // pinned target (by id or name) and/or required labels recorded in metadata,
 // plus the repo for build-cache locality.
 func (o *Orchestrator) targetRequestFor(sess *model.Session) TargetRequest {
-	req := TargetRequest{}
+	req := TargetRequest{SessionID: sess.ID}
 	if repo, _ := sess.Metadata["repo"].(string); repo != "" {
 		req.ProjectPath = repo
 	}

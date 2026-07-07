@@ -206,6 +206,28 @@ func (s *Store) LockHolder(key string) (string, bool, error) {
 	return holder, true, nil
 }
 
+// SweepStaleQuietTargetLocks releases quiet-target leases whose holder no
+// longer has a live starting/running session. Normal run cleanup releases these
+// locks promptly; this is the crash/restart safety net.
+func (s *Store) SweepStaleQuietTargetLocks() (int, error) {
+	res, err := s.db.Exec(
+		`DELETE FROM locks
+		 WHERE kind = ?
+		   AND NOT EXISTS (
+		     SELECT 1 FROM sessions
+		      WHERE sessions.id = locks.holder_session_id
+		        AND sessions.status IN (?, ?)
+		   )`,
+		string(model.LockTargetQuiet),
+		string(model.SessionStarting), string(model.SessionRunning),
+	)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
 // ---------------------------------------------------------------------------
 // Events (audit history)
 // ---------------------------------------------------------------------------

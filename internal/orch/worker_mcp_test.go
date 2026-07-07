@@ -52,13 +52,13 @@ func TestMCPSurfaces_ToolScoping(t *testing.T) {
 	}
 
 	worker := listTools(t, o.WorkerMCPHandler())
-	wantWorker := []string{"ask_user", "create_note", "report_result"}
+	wantWorker := []string{"ask_user", "create_note", "release_quiet_target", "report_result", "request_quiet_target"}
 	if strings.Join(worker, ",") != strings.Join(wantWorker, ",") {
 		t.Fatalf("worker surface = %v, want %v", worker, wantWorker)
 	}
 
 	followup := listTools(t, o.FollowupMCPHandler())
-	wantFollowup := []string{"ask_user", "comment_pr", "create_note", "report_result", "update_pr"}
+	wantFollowup := []string{"ask_user", "comment_pr", "create_note", "release_quiet_target", "report_result", "request_quiet_target", "update_pr"}
 	if strings.Join(followup, ",") != strings.Join(wantFollowup, ",") {
 		t.Fatalf("followup surface = %v, want %v", followup, wantFollowup)
 	}

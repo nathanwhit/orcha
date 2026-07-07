@@ -140,6 +140,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 			// Reclaim asynchronously: a remote rm must not stall scheduling.
 			go s.o.ReclaimWorkspaces(ctx)
 			go s.o.MaintainCaches(ctx) // throttled per target inside
+			go s.o.SweepStaleQuietTargetLocks()
 
 		case <-load.C:
 			// Probe asynchronously: a slow/hung SSH probe must not stall scheduling.
