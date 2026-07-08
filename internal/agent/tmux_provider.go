@@ -327,6 +327,10 @@ func (p *TmuxProvider) arm(runCtx context.Context, cancel context.CancelFunc, ct
 		// On a real completion, surface the agent's final message into the
 		// transcript (the manager's notification summary draws from it) and tear
 		// the TUI down so it doesn't linger holding the slot.
+		earlyExit := spec.OneShot && !completed && runCtx.Err() == nil
+		if earlyExit {
+			success = false
+		}
 		if completed {
 			if msg := finalPaneMessage(finalScreen); msg != "" {
 				out <- Event{Kind: EventText, Source: model.MsgAgent, Content: msg}
@@ -335,7 +339,9 @@ func (p *TmuxProvider) arm(runCtx context.Context, cancel context.CancelFunc, ct
 		}
 		p.teardown(spec.SessionID)
 		msg := "tmux session ended"
-		if !success {
+		if earlyExit {
+			msg = "tmux session exited before completion signal"
+		} else if !success {
 			msg = "tmux session canceled"
 		}
 		out <- Event{Kind: EventDone, Success: success, Content: msg}

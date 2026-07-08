@@ -2253,6 +2253,26 @@ func TestReclaimWorkspaces(t *testing.T) {
 	activePath := mkdir("active")
 	activeWS := newWS(activeObj.ID, activePath)
 
+	// Waiting-user is non-terminal. A manager may be asking the operator about a
+	// publish blocker while a finished worker checkout is still the only copy of
+	// the unpublished branch.
+	waitingObj := &model.Objective{Title: "waiting", Prompt: "p", Status: model.ObjectiveWaitingUser}
+	_ = st.CreateObjective(waitingObj)
+	waitingPath := mkdir("waiting")
+	waitingSess := &model.Session{ObjectiveID: waitingObj.ID, Role: model.RoleImplementer,
+		Agent: model.AgentClaude, Status: model.SessionSucceeded}
+	if err := st.CreateSession(waitingSess); err != nil {
+		t.Fatal(err)
+	}
+	waitingWS := &model.Workspace{ObjectiveID: waitingObj.ID, TargetID: tgt.ID, SessionID: waitingSess.ID,
+		Kind: model.WorkspaceIsolated, BranchName: "orcha/impl-waiting", Path: waitingPath, Status: model.WorkspaceReady}
+	if err := st.CreateWorkspace(waitingWS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateSessionRuntime(waitingSess.ID, func(s *model.Session) { s.WorkspaceID = waitingWS.ID }); err != nil {
+		t.Fatal(err)
+	}
+
 	// Terminal objective but a non-terminal session still references the
 	// workspace -> left alone (safety against the sharing hazard).
 	busyObj := &model.Objective{Title: "busy", Prompt: "p", Status: model.ObjectiveSucceeded}
@@ -2279,6 +2299,14 @@ func TestReclaimWorkspaces(t *testing.T) {
 	}
 	if ws, _ := st.GetWorkspace(activeWS.ID); ws.Status != model.WorkspaceReady {
 		t.Fatalf("active workspace must stay ready, got %s", ws.Status)
+	}
+	// Kept: waiting-user objective is not terminal, and the worker branch has not
+	// been published yet.
+	if _, err := os.Stat(waitingPath); err != nil {
+		t.Fatalf("waiting-user unpublished checkout must be kept, stat err=%v", err)
+	}
+	if ws, _ := st.GetWorkspace(waitingWS.ID); ws.Status != model.WorkspaceReady {
+		t.Fatalf("waiting-user workspace must stay ready, got %s", ws.Status)
 	}
 	// Kept: in-use by a live session.
 	if _, err := os.Stat(busyPath); err != nil {

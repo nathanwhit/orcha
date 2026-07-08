@@ -20,8 +20,9 @@ import (
 // workspace":
 //
 //   - When the OBJECTIVE is terminal, every checkout it owns is reclaimed.
-//   - While the objective is still ACTIVE, a finished session's PRIVATE isolated
-//     checkout is reclaimed once it is provably spent (see reclaimSpentCheckouts).
+//   - While the objective is still non-terminal, a finished session's PRIVATE
+//     isolated checkout is reclaimed once it is provably spent (see
+//     reclaimSpentCheckouts).
 //     This matters because objectives can stay active for hours/days while
 //     spawning many multi-GB checkouts; the old objective-only gating let every
 //     finished checkout sit on disk for the whole objective and filled the target.
@@ -60,7 +61,7 @@ func (o *Orchestrator) ReclaimWorkspaces(ctx context.Context) {
 		if err != nil {
 			continue
 		}
-		if obj.Status != model.ObjectiveActive {
+		if obj.Status.IsTerminal() {
 			for _, ws := range wss {
 				if !inUse[ws.ID] {
 					o.reclaimWorkspace(ctx, ws)

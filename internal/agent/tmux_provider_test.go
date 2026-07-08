@@ -434,6 +434,50 @@ func TestTmuxProvider_OneShotCompletesOnSentinel(t *testing.T) {
 	}
 }
 
+func TestTmuxProvider_OneShotProcessExitBeforeCompletionIsFailure(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+	origPoll := tmuxPollInterval
+	tmuxPollInterval = 50 * time.Millisecond
+	defer func() { tmuxPollInterval = origPoll }()
+
+	p := NewTmux(TmuxConfig{
+		Kind:    model.AgentOther,
+		Command: func(Spec) []string { return []string{"sh", "-c", "exit 0"} },
+	})
+	_, events, err := p.StartSession(context.Background(), Spec{SessionID: "tmux-early-exit-1", OneShot: true})
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	select {
+	case ev := <-doneEvent(events):
+		if ev.Success {
+			t.Fatal("early one-shot process exit reported success")
+		}
+		if !strings.Contains(ev.Content, "before completion signal") {
+			t.Fatalf("done content = %q", ev.Content)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("one-shot process exit did not produce a done event")
+	}
+}
+
+func doneEvent(events <-chan Event) <-chan Event {
+	done := make(chan Event, 1)
+	go func() {
+		defer close(done)
+		for ev := range events {
+			if ev.Kind == EventDone {
+				done <- ev
+				return
+			}
+		}
+	}()
+	return done
+}
+
 // TestTmuxProvider_StreamsPaneOutput proves the live path: output that appears
 // in the pane is streamed to the orchestrator as EventProgress, so a worker's
 // progress is visible without attaching.
