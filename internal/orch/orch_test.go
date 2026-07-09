@@ -264,6 +264,63 @@ func TestInteractiveSteering_ReachesSession(t *testing.T) {
 	_ = o.Cancel(s.ID, false)
 }
 
+func TestAnswerQuestionSteersAskingSession(t *testing.T) {
+	o, st := newTestOrch(t)
+	addTarget(t, st, "local", model.TargetLocal, 2)
+
+	started := make(chan struct{})
+	received := make(chan string, 1)
+	script := func(ctx context.Context, spec agent.Spec, inputs <-chan string, out chan<- agent.Event) {
+		out <- agent.Event{Kind: agent.EventText, Source: model.MsgAgent, Content: "ready"}
+		close(started)
+		select {
+		case msg := <-inputs:
+			received <- msg
+		case <-ctx.Done():
+		}
+	}
+	o.RegisterProvider(agent.NewFake(model.AgentClaude, true, script))
+
+	obj, mgr, err := o.CreateObjective(NewObjectiveSpec{Title: "blocked", Prompt: "wait for user", Agent: model.AgentClaude})
+	if err != nil {
+		t.Fatalf("create objective: %v", err)
+	}
+	run, err := o.StartRun(context.Background(), mgr.ID)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer run.Wait()
+	defer func() { _ = o.Cancel(mgr.ID, false) }()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session did not start")
+	}
+
+	q, err := o.AskUser(mgr.ID, "Which database?", "need a choice", 5)
+	if err != nil {
+		t.Fatalf("ask: %v", err)
+	}
+	if _, err := o.AnswerQuestion(q.ID, "postgres"); err != nil {
+		t.Fatalf("answer: %v", err)
+	}
+
+	select {
+	case msg := <-received:
+		if msg != "answer: postgres" {
+			t.Fatalf("steered message = %q, want %q", msg, "answer: postgres")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("answer was not steered into the live session")
+	}
+
+	reloaded, _ := st.GetObjective(obj.ID)
+	if reloaded.Status != model.ObjectiveActive {
+		t.Fatalf("objective should return to active, got %s", reloaded.Status)
+	}
+}
+
 func TestNonInteractiveSteering_CancelsAndResumes(t *testing.T) {
 	o, st := newTestOrch(t)
 	addTarget(t, st, "local", model.TargetLocal, 2)

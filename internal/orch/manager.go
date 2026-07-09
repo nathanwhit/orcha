@@ -90,9 +90,6 @@ func (o *Orchestrator) AnswerQuestion(questionID, answer string) (*model.Questio
 	if err != nil {
 		return nil, err
 	}
-	if q.SessionID != "" {
-		_ = o.emit(q.SessionID, model.MsgUser, model.KindText, "answer: "+answer, model.JSONMap{"question_id": questionID})
-	}
 	if q.ObjectiveID != "" {
 		open, _ := o.st.ListOpenQuestions()
 		stillBlocked := false
@@ -109,6 +106,12 @@ func (o *Orchestrator) AnswerQuestion(questionID, answer string) (*model.Questio
 		}
 	}
 	o.audit(q.ObjectiveID, q.SessionID, "question_answered", answer, model.JSONMap{"question_id": questionID})
+	if q.SessionID != "" {
+		if err := o.Steer(context.Background(), q.SessionID, "answer: "+answer); err != nil {
+			o.audit(q.ObjectiveID, q.SessionID, "question_answer_delivery_failed", err.Error(), model.JSONMap{"question_id": questionID})
+			return q, err
+		}
+	}
 	return q, nil
 }
 
