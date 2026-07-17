@@ -45,6 +45,21 @@ func reviewGateFixture(t *testing.T, gate bool) (*Orchestrator, *model.Objective
 	return o, obj, mgr, impl, f
 }
 
+// implBranch returns the branch of a session's workspace — the branch its
+// publishes default to, and so the key its publish state is held under.
+func implBranch(t *testing.T, o *Orchestrator, implID string) string {
+	t.Helper()
+	s, err := o.st.GetSession(implID)
+	if err != nil {
+		t.Fatalf("session: %v", err)
+	}
+	ws, err := o.st.GetWorkspace(s.WorkspaceID)
+	if err != nil {
+		t.Fatalf("workspace: %v", err)
+	}
+	return ws.BranchName
+}
+
 func reviewersFor(o *Orchestrator, objID string) []*model.Session {
 	all, _ := o.st.ListSessionsByObjective(objID)
 	var out []*model.Session
@@ -109,7 +124,7 @@ func TestReviewGate_OnHoldsAndSpawnsAdversary(t *testing.T) {
 		t.Fatal("reviewer prompt must not embed the diff text; it reads the change from its checkout")
 	}
 	gotImpl, _ := o.st.GetSession(impl.ID)
-	if _, ok := pendingPublishSpec(gotImpl); !ok {
+	if ps := readPublishState(gotImpl, implBranch(t, o, impl.ID)); ps.Pending == nil {
 		t.Fatal("publish intent was not stashed on the implementer")
 	}
 	// Same diff, second attempt: a review is already in flight — do not duplicate it.
@@ -197,7 +212,7 @@ func TestReviewGate_RequestChangesHoldsThenReReviewsOnNewDiff(t *testing.T) {
 		t.Fatalf("request_changes must not open a PR, got %d", len(prs))
 	}
 	gotImpl, _ := o.st.GetSession(impl.ID)
-	if v, _ := gotImpl.Metadata["review_verdict"].(string); v != reviewRequestChanges {
+	if v := readPublishState(gotImpl, implBranch(t, o, impl.ID)).Verdict; v != reviewRequestChanges {
 		t.Fatalf("verdict on implementer = %q, want %q", v, reviewRequestChanges)
 	}
 

@@ -90,18 +90,13 @@ func (o *Orchestrator) otherProvider(kind model.AgentKind) model.AgentKind {
 }
 
 // activeReviewerFor returns a non-terminal reviewer session already reviewing
-// implID at fingerprint fp, or nil — the guard that stops a second publish_pr
-// from spawning a duplicate reviewer for the same diff (mirrors activePRFollowup).
-func (o *Orchestrator) activeReviewerFor(objectiveID, implID, fp string) *model.Session {
-	sessions, err := o.st.ListSessionsByObjective(objectiveID)
-	if err != nil {
-		return nil
-	}
-	for _, s := range sessions {
-		if s.Role != model.RoleReviewer || s.Status.IsTerminal() {
-			continue
-		}
-		if ri, _ := s.Metadata["reviews_session"].(string); ri != implID {
+// implID's branch at fingerprint fp, or nil — the guard that stops a second
+// publish_pr from spawning a duplicate reviewer for the same diff (mirrors
+// activePRFollowup). Branch is part of the match because one session can publish
+// several branches, and two of them could legitimately carry the same diff.
+func (o *Orchestrator) activeReviewerFor(objectiveID, implID, branch, fp string) *model.Session {
+	for _, s := range o.activeReviewersFor(objectiveID, implID) {
+		if rb, _ := s.Metadata["review_branch"].(string); rb != branch {
 			continue
 		}
 		if rf, _ := s.Metadata["review_fingerprint"].(string); rf == fp {
@@ -111,51 +106,141 @@ func (o *Orchestrator) activeReviewerFor(objectiveID, implID, fp string) *model.
 	return nil
 }
 
-// stashPendingPublish records the publish intent on the implementer session so
-// the reviewer can replay it (open the PR with the manager's title/body) once it
-// approves.
-func (o *Orchestrator) stashPendingPublish(sessID string, spec PublishSpec) error {
+// reviewerHoldingCheckout returns a reviewer of implID that is still using the
+// implementer's checkout, or nil. A reviewer inherits that one checkout, so this
+// reports whether a named-branch publish may switch it to another branch.
+//
+// "Still using it" is not the same as "not terminal": submit_review is by
+// contract how a reviewer finishes, but it does not end the session — the agent
+// exits on its own and the watcher marks it terminal some time later. Waiting for
+// terminal would stall the next branch behind a reviewer that is already done.
+func (o *Orchestrator) reviewerHoldingCheckout(objectiveID, implID string) *model.Session {
+	for _, s := range o.activeReviewersFor(objectiveID, implID) {
+		if submitted, _ := s.Metadata["review_submitted"].(bool); !submitted {
+			return s
+		}
+	}
+	return nil
+}
+
+func (o *Orchestrator) activeReviewersFor(objectiveID, implID string) []*model.Session {
+	sessions, err := o.st.ListSessionsByObjective(objectiveID)
+	if err != nil {
+		return nil
+	}
+	var out []*model.Session
+	for _, s := range sessions {
+		if s.Role != model.RoleReviewer || s.Status.IsTerminal() {
+			continue
+		}
+		if ri, _ := s.Metadata["reviews_session"].(string); ri != implID {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// publishState is one branch's publish attempt and the verdict on it, held on
+// the implementer session. It is keyed by branch rather than stored flat because
+// a session can publish more than one branch (a manager splitting a mixed branch
+// into focused PRs): with a single slot, the second publish_pr would overwrite
+// the first's held intent, and the first reviewer's approval would then replay
+// the SECOND branch's spec — opening the wrong PR.
+type publishState struct {
+	Verdict     string
+	Fingerprint string
+	Findings    string
+	ReviewedBy  string
+	Pending     *PublishSpec // the held publish intent, replayed on approval
+}
+
+// readPublishState returns the state for a branch, or the zero value. Session
+// metadata is JSON in the store, so round-tripped values arrive as map[string]any
+// while a same-process write is still a model.JSONMap; both are handled.
+func readPublishState(s *model.Session, branch string) publishState {
+	var ps publishState
+	if s == nil || s.Metadata == nil {
+		return ps
+	}
+	rec := asMap(asMap(s.Metadata["publishes"])[branch])
+	if rec == nil {
+		return ps
+	}
+	ps.Verdict = asString(rec["verdict"])
+	ps.Fingerprint = asString(rec["fingerprint"])
+	ps.Findings = asString(rec["findings"])
+	ps.ReviewedBy = asString(rec["reviewed_by"])
+	if pm := asMap(rec["pending_publish"]); pm != nil {
+		ps.Pending = &PublishSpec{
+			Title:         asString(pm["title"]),
+			Body:          asString(pm["body"]),
+			CommitMessage: asString(pm["commit_message"]),
+			BaseBranch:    asString(pm["base_branch"]),
+			Branch:        asString(pm["branch"]),
+		}
+	}
+	return ps
+}
+
+// updatePublishState mutates one branch's state in place, leaving other branches'
+// records untouched.
+func (o *Orchestrator) updatePublishState(sessID, branch string, mut func(ps *publishState)) error {
 	_, err := o.st.UpdateSessionRuntime(sessID, func(s *model.Session) {
+		ps := readPublishState(s, branch)
+		mut(&ps)
 		if s.Metadata == nil {
 			s.Metadata = model.JSONMap{}
 		}
-		s.Metadata["pending_publish"] = model.JSONMap{
-			"title":          spec.Title,
-			"body":           spec.Body,
-			"commit_message": spec.CommitMessage,
-			"base_branch":    spec.BaseBranch,
+		all := asMap(s.Metadata["publishes"])
+		if all == nil {
+			all = map[string]any{}
 		}
+		rec := model.JSONMap{
+			"verdict":     ps.Verdict,
+			"fingerprint": ps.Fingerprint,
+			"findings":    ps.Findings,
+			"reviewed_by": ps.ReviewedBy,
+		}
+		if ps.Pending != nil {
+			rec["pending_publish"] = model.JSONMap{
+				"title":          ps.Pending.Title,
+				"body":           ps.Pending.Body,
+				"commit_message": ps.Pending.CommitMessage,
+				"base_branch":    ps.Pending.BaseBranch,
+				"branch":         ps.Pending.Branch,
+			}
+		}
+		all[branch] = rec
+		s.Metadata["publishes"] = all
 	})
 	return err
 }
 
-// pendingPublishSpec reads back a stashed publish intent. Session metadata is
-// JSON in the store, so a round-tripped value arrives as map[string]any.
-func pendingPublishSpec(s *model.Session) (PublishSpec, bool) {
-	raw, ok := s.Metadata["pending_publish"]
-	if !ok {
-		return PublishSpec{}, false
-	}
-	m, ok := raw.(map[string]any)
-	if !ok {
-		// A same-process write (before any DB round-trip) is a model.JSONMap.
-		jm, ok2 := raw.(model.JSONMap)
-		if !ok2 {
-			return PublishSpec{}, false
-		}
-		m = map[string]any(jm)
-	}
-	return PublishSpec{
-		Title:         asString(m["title"]),
-		Body:          asString(m["body"]),
-		CommitMessage: asString(m["commit_message"]),
-		BaseBranch:    asString(m["base_branch"]),
-	}, true
+// stashPendingPublish records the publish intent for a branch so the reviewer can
+// replay it (open the PR with the manager's title/body) once it approves.
+func (o *Orchestrator) stashPendingPublish(sessID, branch string, spec PublishSpec) error {
+	return o.updatePublishState(sessID, branch, func(ps *publishState) {
+		ps.Pending = &spec
+	})
 }
 
 func asString(v any) string {
 	s, _ := v.(string)
 	return s
+}
+
+// asMap normalizes a JSON-ish value to a plain map, accepting both the
+// map[string]any that comes back from the store and the model.JSONMap a
+// same-process write leaves behind.
+func asMap(v any) map[string]any {
+	switch m := v.(type) {
+	case map[string]any:
+		return m
+	case model.JSONMap:
+		return map[string]any(m)
+	}
+	return nil
 }
 
 // firstLine returns the first non-empty line of s, bounded, for compact error
@@ -174,10 +259,11 @@ func firstLine(s string) string {
 // ensureWorkspace, since RoleReviewer needs an isolated workspace) and the diff
 // inlined into its goal. It carries the reviewed session id and the diff
 // fingerprint in metadata so submit_review and the gate can correlate the verdict.
-func (o *Orchestrator) spawnReviewer(ctx context.Context, impl *model.Session, repo, fp string) (*model.Session, error) {
+func (o *Orchestrator) spawnReviewer(ctx context.Context, impl *model.Session, repo, branch, fp string) (*model.Session, error) {
 	reviewer := o.otherProvider(impl.Agent)
 	meta := model.JSONMap{
 		"reviews_session":    impl.ID,
+		"review_branch":      branch,
 		"review_fingerprint": fp,
 		// Inherit the implementer's ACTUAL checkout (its branch with the change
 		// applied) instead of a clean tree with the diff pasted into the prompt. The
@@ -202,8 +288,20 @@ func (o *Orchestrator) spawnReviewer(ctx context.Context, impl *model.Session, r
 	}
 	// Point the reviewer at the change in its own checkout rather than inlining it.
 	diffHint := "Run `git diff` against the base branch (and `git log -p`) to see exactly what changed."
-	if ws, err := o.st.GetWorkspace(impl.WorkspaceID); err == nil && ws != nil && ws.BaseSHA != "" {
+	ws, wsErr := o.st.GetWorkspace(impl.WorkspaceID)
+	if wsErr == nil && ws != nil && ws.BaseSHA != "" {
 		diffHint = fmt.Sprintf("Run `git diff %s..HEAD` and `git log -p %s..HEAD` to see exactly what changed.", ws.BaseSHA, ws.BaseSHA)
+	}
+	// A review of a named branch has to happen ON that branch. The reviewer
+	// inherits this very checkout and may commit fixes that ship with the PR, so
+	// leaving HEAD on the implementer's own branch would review the wrong tree and
+	// strand any fix on a branch nothing publishes. Switch before the session
+	// exists, so the reviewer never observes the old HEAD. Callers serialize
+	// named-branch reviews, so nothing else is using the checkout here.
+	if wsErr == nil && ws != nil && ws.Path != "" && branch != "" && branch != ws.BranchName {
+		if err := o.forgeForWorkspace(ws).CheckoutRef(ctx, ws.Path, branch); err != nil {
+			return nil, fmt.Errorf("could not check out %s for review: %w", branch, err)
+		}
 	}
 	goal := fmt.Sprintf(
 		"Adversarially review the implementer's change before it ships as a PR.\n\n"+
@@ -282,15 +380,35 @@ func (o *Orchestrator) mcpSubmitReview(ctx context.Context, args map[string]any)
 	if err != nil {
 		return "", err
 	}
+	implWS, _ := o.st.GetWorkspace(impl.WorkspaceID)
+	// Which of the implementer's branches this review is bound to. Reviewers
+	// spawned before review_branch existed carry none; they can only ever have
+	// reviewed the workspace's own branch.
+	branch, _ := reviewer.Metadata["review_branch"].(string)
+	if branch == "" && implWS != nil {
+		branch = implWS.BranchName
+	}
+	st := readPublishState(impl, branch)
 	// The reviewer shares the implementer's checkout and MAY have committed a fix
 	// onto the branch. That changes the diff, which would move the fingerprint and
 	// make PublishPR reject this very approval as "stale" — spawning an endless
 	// re-review. So pin the verdict to the diff AS IT STANDS NOW (post-fix), which
-	// is exactly what the publish will ship. Falls back to the spawn-time
-	// fingerprint if the checkout can't be read.
-	if implWS, werr := o.st.GetWorkspace(impl.WorkspaceID); werr == nil && implWS != nil && implWS.Path != "" {
-		if d, derr := o.forgeForWorkspace(implWS).Diff(ctx, implWS.Path); derr == nil {
-			fp = diffFingerprint(d)
+	// is exactly what the publish will ship. It must be measured the same way
+	// PublishPR will measure it, so mirror the held spec's branch/base. Falls back
+	// to the spawn-time fingerprint if the checkout can't be read.
+	if implWS != nil && implWS.Path != "" {
+		specBranch, base := "", ""
+		if st.Pending != nil {
+			specBranch, base = st.Pending.Branch, st.Pending.BaseBranch
+		}
+		if base == "" {
+			base = implWS.BaseRef
+		}
+		if base == "" {
+			base = "main"
+		}
+		if got, derr := o.publishFingerprint(ctx, o.forgeForWorkspace(implWS), implWS, base, specBranch); derr == nil {
+			fp = got
 		}
 	}
 
@@ -305,15 +423,13 @@ func (o *Orchestrator) mcpSubmitReview(ctx context.Context, args map[string]any)
 		findingsText = strings.TrimSpace(b.String())
 	}
 
-	// Record the verdict on the reviewed session so the publish gate can read it.
-	if _, err := o.st.UpdateSessionRuntime(implID, func(s *model.Session) {
-		if s.Metadata == nil {
-			s.Metadata = model.JSONMap{}
-		}
-		s.Metadata["review_verdict"] = verdict
-		s.Metadata["review_fingerprint"] = fp
-		s.Metadata["review_findings"] = findingsText
-		s.Metadata["reviewed_by"] = reviewer.ID
+	// Record the verdict against the reviewed branch so the publish gate can read
+	// it. Other branches' held publishes and verdicts are left untouched.
+	if err := o.updatePublishState(implID, branch, func(ps *publishState) {
+		ps.Verdict = verdict
+		ps.Fingerprint = fp
+		ps.Findings = findingsText
+		ps.ReviewedBy = reviewer.ID
 	}); err != nil {
 		return "", err
 	}
@@ -326,9 +442,15 @@ func (o *Orchestrator) mcpSubmitReview(ctx context.Context, args map[string]any)
 		Visibility:  model.VisibilitySecondary,
 	})
 	// Make the verdict the reviewer's handoff so it shows in the UI / any
-	// completion relay.
+	// completion relay. review_submitted also releases the implementer's checkout:
+	// the review is decided, so the next branch need not wait for this session to
+	// go terminal.
 	_, _ = o.st.UpdateSessionRuntime(reviewer.ID, func(s *model.Session) {
 		s.HandoffSummary = strings.ToUpper(verdict) + ": " + findingsText
+		if s.Metadata == nil {
+			s.Metadata = model.JSONMap{}
+		}
+		s.Metadata["review_submitted"] = true
 	})
 	o.audit(reviewer.ObjectiveID, reviewer.ID, "review_submitted", verdict,
 		model.JSONMap{"reviews_session": implID})
@@ -341,14 +463,14 @@ func (o *Orchestrator) mcpSubmitReview(ctx context.Context, args map[string]any)
 		return "changes requested; the manager has your findings and the PR is held.", nil
 	}
 
-	// Approved: replay the held publish so the PR opens now.
-	spec, ok := pendingPublishSpec(impl)
-	if !ok {
+	// Approved: replay the held publish so the PR opens now. st was read before the
+	// verdict write, which preserves the held intent.
+	if st.Pending == nil {
 		o.steerManagerOf(impl, fmt.Sprintf(
 			"Adversarial review APPROVED session %s (%q). Call publish_pr to ship it.", impl.ID, impl.Title))
 		return "approved; the manager has been told it is clear to publish.", nil
 	}
-	pr, err := o.PublishPR(ctx, impl.ID, spec)
+	pr, err := o.PublishPR(ctx, impl.ID, *st.Pending)
 	if err != nil {
 		o.steerManagerOf(impl, fmt.Sprintf(
 			"Adversarial review APPROVED session %s (%q), but auto-publish failed: %v. Call publish_pr to retry.",

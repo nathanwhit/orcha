@@ -142,6 +142,93 @@ func (g *GitForge) Diff(ctx context.Context, workspacePath string) (string, erro
 	return out, nil
 }
 
+// DiffRef returns ref's change relative to base, ignoring the working tree.
+//
+// It resolves base explicitly rather than through resolveBase: that helper
+// prefers the *checked-out* branch's upstream, which is the wrong comparison
+// point when the caller is publishing some other branch out of this checkout
+// (and once a branch has been pushed, its upstream exists — so resolveBase would
+// silently diff the branch against itself). The three-dot spec compares ref to
+// its merge-base with base, so commits that landed on base afterwards don't show
+// up as spurious reversals.
+func (g *GitForge) DiffRef(ctx context.Context, workspacePath, base, ref string) (string, error) {
+	baseRef := g.baseRefFor(ctx, workspacePath, base)
+	if baseRef == "" {
+		return "", nil // no base to compare against
+	}
+	spec := baseRef + "..." + ref
+	stat, err := g.git(ctx, workspacePath, "diff", "--stat", spec)
+	if err != nil {
+		return "", err
+	}
+	patch, err := g.git(ctx, workspacePath, "diff", spec)
+	if err != nil {
+		return "", err
+	}
+	out := strings.TrimSpace(stat)
+	if p := strings.TrimSpace(patch); p != "" {
+		if out != "" {
+			out += "\n\n"
+		}
+		out += p
+	}
+	return out, nil
+}
+
+// baseRefFor resolves base to a ref that exists in the checkout, preferring the
+// remote-tracking copy (origin/main) — what a fresh branch actually forked from
+// — over a local branch of the same name, which may be stale or absent.
+func (g *GitForge) baseRefFor(ctx context.Context, dir, base string) string {
+	if base == "" {
+		return ""
+	}
+	for _, cand := range []string{"origin/" + base, base} {
+		if ok, _ := g.RefExists(ctx, dir, cand); ok {
+			return cand
+		}
+	}
+	return ""
+}
+
+// IsDirty reports whether the working tree has uncommitted changes.
+func (g *GitForge) IsDirty(ctx context.Context, workspacePath string) (bool, error) {
+	status, err := g.git(ctx, workspacePath, "status", "--porcelain")
+	if err != nil {
+		return false, err
+	}
+	return status != "", nil
+}
+
+// RefExists reports whether ref names a commit in the checkout.
+func (g *GitForge) RefExists(ctx context.Context, workspacePath, ref string) (bool, error) {
+	if ref == "" {
+		return false, nil
+	}
+	if _, err := g.git(ctx, workspacePath, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err != nil {
+		return false, nil // a non-resolving ref exits non-zero; that's an answer, not a failure
+	}
+	return true, nil
+}
+
+// CheckoutRef switches the workspace to ref.
+func (g *GitForge) CheckoutRef(ctx context.Context, workspacePath, ref string) error {
+	_, err := g.git(ctx, workspacePath, "checkout", ref)
+	return err
+}
+
+// CurrentBranch returns the checked-out branch, or "" when HEAD is detached.
+func (g *GitForge) CurrentBranch(ctx context.Context, workspacePath string) (string, error) {
+	out, err := g.git(ctx, workspacePath, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	out = strings.TrimSpace(out)
+	if out == "HEAD" {
+		return "", nil // detached
+	}
+	return out, nil
+}
+
 // resolveBase finds a ref to diff the branch against: the current branch's
 // upstream if set, else the remote's default branch (origin/HEAD).
 func (g *GitForge) resolveBase(ctx context.Context, dir string) (string, error) {

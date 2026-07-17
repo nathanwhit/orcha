@@ -99,6 +99,14 @@ func (o *Orchestrator) toolPublishPR() mcp.Tool {
 			"title":          mcpStr,
 			"body":           mcpStr,
 			"commit_message": mcpStr,
+			"branch": map[string]any{
+				"type": "string",
+				"description": "publish this branch from the session's checkout instead of the session's own branch. " +
+					"Use it to split one session's work into focused PRs: create the branches in that session's " +
+					"checkout (it already has the commits and a warm build tree) and publish each one, rather than " +
+					"spawning a session per PR and paying for a fresh checkout and a cold build. The branch must " +
+					"already be committed and the checkout clean. Publish one branch at a time: each gets its own review.",
+			},
 		}, "session_id", "title", "body"),
 		Handler: o.mcpPublishPR,
 	}
@@ -295,6 +303,7 @@ func (o *Orchestrator) mcpPublishPR(ctx context.Context, args map[string]any) (s
 		Title:         mcp.StringArg(args, "title"),
 		Body:          mcp.StringArg(args, "body"),
 		CommitMessage: mcp.StringArg(args, "commit_message"),
+		Branch:        mcp.StringArg(args, "branch"),
 	})
 	if err != nil {
 		return "", err

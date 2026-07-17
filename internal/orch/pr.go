@@ -101,10 +101,45 @@ type PublishSpec struct {
 	Body          string
 	CommitMessage string // from the agent, never a generic backend template
 	BaseBranch    string
+	// Branch publishes an already-committed branch from the session's checkout
+	// instead of the workspace's own branch. Empty means the ordinary path: the
+	// workspace's branch, including any uncommitted work.
+	//
+	// This exists so a manager can split one branch into focused PRs without
+	// paying for a new checkout per PR. A session's workspace is where the build
+	// artifacts live (tens of GB, hours to rebuild), so spawning a session per PR
+	// — the only way to get a second branch before this — meant a cold build for
+	// what is really two `git branch` calls in a tree that already has the work.
+	Branch string
 }
 
 // ErrUnsafePublish indicates a mechanical safety check failed before any push.
 var ErrUnsafePublish = errors.New("orch: unsafe to publish PR")
+
+// publishFingerprint hashes the change a publish would ship, so a review verdict
+// can be pinned to it. branch is the PublishSpec's — empty for the ordinary path,
+// which fingerprints the working tree against base because CommitAll has not run
+// yet and uncommitted work still counts. A named branch fingerprints the branch
+// itself: the tree is required to be clean and is not what ships.
+//
+// PublishPR and submitReview must agree here — a verdict recorded under one
+// measure and checked under the other never matches, and the publish re-reviews
+// forever.
+func (o *Orchestrator) publishFingerprint(ctx context.Context, f forge.Forge, ws *model.Workspace, base, branch string) (string, error) {
+	var (
+		diff string
+		err  error
+	)
+	if branch == "" {
+		diff, err = f.Diff(ctx, ws.Path)
+	} else {
+		diff, err = f.DiffRef(ctx, ws.Path, base, branch)
+	}
+	if err != nil {
+		return "", err
+	}
+	return diffFingerprint(diff), nil
+}
 
 // PublishPR turns a session's workspace changes into a pull request. It runs the
 // spec's mechanical-safety checks before pushing, acquires the PR branch lock
@@ -137,32 +172,68 @@ func (o *Orchestrator) PublishPR(ctx context.Context, sessionID string, spec Pub
 	// not the orchestrator host — otherwise the checkout path does not exist.
 	f := o.forgeForWorkspace(ws)
 
+	// The branch this PR ships from: a caller-named one (splitting a checkout's
+	// work into focused PRs) or, by default, the workspace's own.
+	branch := spec.Branch
+	named := branch != ""
+	if !named {
+		branch = ws.BranchName
+	}
+
+	base := spec.BaseBranch
+	if base == "" {
+		base = ws.BaseRef
+	}
+	if base == "" {
+		base = "main"
+	}
+
+	// A named branch must already be committed: the ordinary path's CommitAll
+	// would sweep the working tree onto whatever is checked out, which for a named
+	// branch is very likely NOT that branch — silently attaching the tree's work
+	// to the wrong PR, or to none.
+	if named {
+		if ok, err := f.RefExists(ctx, ws.Path, branch); err != nil {
+			return nil, err
+		} else if !ok {
+			return nil, fmt.Errorf("%w: branch %q does not exist in the session's checkout", ErrUnsafePublish, branch)
+		}
+		if dirty, err := f.IsDirty(ctx, ws.Path); err != nil {
+			return nil, err
+		} else if dirty {
+			return nil, fmt.Errorf("%w: the checkout has uncommitted changes; commit them onto the branch you mean to publish (publishing %q would silently leave them out)", ErrUnsafePublish, branch)
+		}
+	}
+
 	// --- Adversarial review gate (opt-in per project) ---
 	// When the project enables it, a PR may not open until a cross-provider
 	// reviewer has approved THIS exact diff. The first publish attempt stashes the
 	// intent, spawns the reviewer, and is held; submit_review's approve replays
 	// PublishPR, which then finds a matching verdict here and falls through to open.
 	if o.reviewGateEnabled(repo) {
-		diff, derr := f.Diff(ctx, ws.Path)
+		fp, derr := o.publishFingerprint(ctx, f, ws, base, spec.Branch)
 		if derr != nil {
 			return nil, derr
 		}
-		fp := diffFingerprint(diff)
-		verdict, _ := sess.Metadata["review_verdict"].(string)
-		vfp, _ := sess.Metadata["review_fingerprint"].(string)
+		st := readPublishState(sess, branch)
 		switch {
-		case verdict == reviewApprove && vfp == fp:
+		case st.Verdict == reviewApprove && st.Fingerprint == fp:
 			// Approved for this exact diff — fall through to the publish path.
-		case verdict == reviewRequestChanges && vfp == fp:
-			findings, _ := sess.Metadata["review_findings"].(string)
-			return nil, fmt.Errorf("%w: review requested changes — %s", ErrUnsafePublish, firstLine(findings))
-		case o.activeReviewerFor(sess.ObjectiveID, sess.ID, fp) != nil:
+		case st.Verdict == reviewRequestChanges && st.Fingerprint == fp:
+			return nil, fmt.Errorf("%w: review requested changes — %s", ErrUnsafePublish, firstLine(st.Findings))
+		case o.activeReviewerFor(sess.ObjectiveID, sess.ID, branch, fp) != nil:
 			return nil, fmt.Errorf("%w: a review of this change is already in progress; you'll be notified with the verdict", ErrUnsafePublish)
+		// Reviewers inherit this session's single checkout and a named-branch
+		// review checks its branch out there, so two in flight would fight over the
+		// working tree. Hold the second rather than corrupt both: the manager gets
+		// this branch's PR after the first review lands.
+		case named && o.reviewerHoldingCheckout(sess.ObjectiveID, sess.ID) != nil:
+			return nil, fmt.Errorf("%w: another branch from this session is under review and the reviewer holds the checkout; publish %q again once that review reports", ErrUnsafePublish, branch)
 		default:
-			if err := o.stashPendingPublish(sess.ID, spec); err != nil {
+			if err := o.stashPendingPublish(sess.ID, branch, spec); err != nil {
 				return nil, err
 			}
-			rv, err := o.spawnReviewer(ctx, sess, repo, fp)
+			rv, err := o.spawnReviewer(ctx, sess, repo, branch, fp)
 			if err != nil {
 				return nil, fmt.Errorf("%w: could not start the review: %v", ErrUnsafePublish, err)
 			}
@@ -176,31 +247,42 @@ func (o *Orchestrator) PublishPR(ctx context.Context, sessionID string, spec Pub
 	} else if !ok {
 		return nil, fmt.Errorf("%w: repo %s not found", ErrUnsafePublish, repo)
 	}
-	// Commit any edits the worker made but didn't commit (acceptEdits agents can
-	// edit but not run git), so there's a diff to publish.
-	commitMsg := spec.CommitMessage
-	if commitMsg == "" {
-		commitMsg = "orcha: " + spec.Title
-	}
-	if _, err := f.CommitAll(ctx, ws.Path, commitMsg); err != nil {
-		return nil, err
-	}
-	if ok, err := f.HasDiff(ctx, ws.Path); err != nil {
-		return nil, err
-	} else if !ok {
-		return nil, fmt.Errorf("%w: no diff in workspace", ErrUnsafePublish)
-	}
-
-	base := spec.BaseBranch
-	if base == "" {
-		base = ws.BaseRef
-	}
-	if base == "" {
-		base = "main"
+	if named {
+		// Already verified committed and clean above; the branch carries the change.
+		if diff, err := f.DiffRef(ctx, ws.Path, base, branch); err != nil {
+			return nil, err
+		} else if strings.TrimSpace(diff) == "" {
+			return nil, fmt.Errorf("%w: branch %q has no changes against %s", ErrUnsafePublish, branch, base)
+		}
+	} else {
+		// The default path pushes ws.BranchName but commits to whatever is checked
+		// out, so the two must agree. They normally do; they can diverge once a
+		// named-branch review has moved HEAD in this checkout. Publishing anyway
+		// would commit the tree onto one branch and push another — quietly dropping
+		// the work. Refuse instead. ("" is a Fake that doesn't model HEAD, or a
+		// detached HEAD, which the old behaviour tolerated.)
+		if head, err := f.CurrentBranch(ctx, ws.Path); err == nil && head != "" && head != branch {
+			return nil, fmt.Errorf("%w: the checkout is on %q but this session publishes %q; pass branch=%q to publish what is checked out, or switch back",
+				ErrUnsafePublish, head, branch, head)
+		}
+		// Commit any edits the worker made but didn't commit (acceptEdits agents can
+		// edit but not run git), so there's a diff to publish.
+		commitMsg := spec.CommitMessage
+		if commitMsg == "" {
+			commitMsg = "orcha: " + spec.Title
+		}
+		if _, err := f.CommitAll(ctx, ws.Path, commitMsg); err != nil {
+			return nil, err
+		}
+		if ok, err := f.HasDiff(ctx, ws.Path); err != nil {
+			return nil, err
+		} else if !ok {
+			return nil, fmt.Errorf("%w: no diff in workspace", ErrUnsafePublish)
+		}
 	}
 
 	// Branch lock: one updater per PR branch. Keyed by repo+branch for new PRs.
-	lockKey := "pr_branch:" + repo + ":" + ws.BranchName
+	lockKey := "pr_branch:" + repo + ":" + branch
 	if err := o.st.AcquireLock(lockKey, model.LockPRBranch, sessionID, "publish"); err != nil {
 		if errors.Is(err, store.ErrLockHeld) {
 			return nil, fmt.Errorf("%w: branch lock unavailable", ErrUnsafePublish)
@@ -213,13 +295,13 @@ func (o *Orchestrator) PublishPR(ctx context.Context, sessionID string, spec Pub
 	// (set during workspace prep). The PR opens against the upstream repo, with
 	// the head qualified as fork-owner:branch when the branch lives on a fork.
 	pushRepo, _ := ws.Metadata["push_repo"].(string)
-	headSHA, err := f.PushBranch(ctx, repo, ws.Path, ws.BranchName, false)
+	headSHA, err := f.PushBranch(ctx, repo, ws.Path, branch, false)
 	if err != nil {
 		return nil, err
 	}
-	head := ws.BranchName
+	head := branch
 	if pushRepo != "" && pushRepo != repo {
-		head = repoOwner(pushRepo) + ":" + ws.BranchName
+		head = repoOwner(pushRepo) + ":" + branch
 	}
 	res, err := f.OpenPR(ctx, repo, head, base, spec.Title, spec.Body)
 	if err != nil {
@@ -232,7 +314,7 @@ func (o *Orchestrator) PublishPR(ctx context.Context, sessionID string, spec Pub
 		Repo:               repo,
 		Number:             res.Number,
 		URL:                res.URL,
-		Branch:             ws.BranchName,
+		Branch:             branch,
 		BaseBranch:         base,
 		HeadSHA:            firstNonEmpty(res.HeadSHA, headSHA),
 		Status:             model.PROpen,

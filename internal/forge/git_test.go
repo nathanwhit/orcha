@@ -392,3 +392,135 @@ func hermeticGit(t *testing.T) {
 	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 }
+
+// DiffRef describes a branch that is NOT checked out — the case that lets one
+// checkout publish several branches.
+func TestGitForge_DiffRef(t *testing.T) {
+	work, _ := setupRepo(t)
+	g := NewGit()
+	ctx := context.Background()
+
+	// Two branches cut from main, each with its own file. HEAD stays on main.
+	for _, b := range []struct{ branch, file string }{{"split-a", "a.txt"}, {"split-b", "b.txt"}} {
+		mustGit(t, work, "checkout", "-b", b.branch, "main")
+		if err := os.WriteFile(filepath.Join(work, b.file), []byte("x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mustGit(t, work, "add", ".")
+		mustGit(t, work, "commit", "-m", "add "+b.file)
+	}
+	mustGit(t, work, "checkout", "main")
+
+	a, err := g.DiffRef(ctx, work, "main", "split-a")
+	if err != nil {
+		t.Fatalf("DiffRef split-a: %v", err)
+	}
+	if !strings.Contains(a, "a.txt") {
+		t.Fatalf("split-a diff should show a.txt, got:\n%s", a)
+	}
+	if strings.Contains(a, "b.txt") {
+		t.Fatalf("split-a diff leaked the other branch's file:\n%s", a)
+	}
+	b, err := g.DiffRef(ctx, work, "main", "split-b")
+	if err != nil {
+		t.Fatalf("DiffRef split-b: %v", err)
+	}
+	if !strings.Contains(b, "b.txt") || strings.Contains(b, "a.txt") {
+		t.Fatalf("split-b diff should show only b.txt, got:\n%s", b)
+	}
+	// Distinct diffs must fingerprint distinctly — the review gate depends on it.
+	if a == b {
+		t.Fatal("two different branches produced identical diffs")
+	}
+}
+
+// DiffRef must ignore the working tree: a named branch ships what is committed
+// on it, and the fingerprint the review gate pins must not move because some
+// unrelated edit is sitting in the checkout.
+func TestGitForge_DiffRef_IgnoresWorkingTree(t *testing.T) {
+	work, _ := setupRepo(t)
+	g := NewGit()
+	ctx := context.Background()
+
+	mustGit(t, work, "checkout", "-b", "split-a", "main")
+	if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, work, "add", ".")
+	mustGit(t, work, "commit", "-m", "add a.txt")
+	mustGit(t, work, "checkout", "main")
+
+	before, err := g.DiffRef(ctx, work, "main", "split-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Dirty the checkout with something that has nothing to do with the branch.
+	if err := os.WriteFile(filepath.Join(work, "scratch.txt"), []byte("junk\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	after, err := g.DiffRef(ctx, work, "main", "split-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before != after {
+		t.Fatalf("a dirty working tree moved a branch's diff:\nbefore:\n%s\nafter:\n%s", before, after)
+	}
+	if strings.Contains(after, "scratch.txt") {
+		t.Fatalf("branch diff leaked working-tree junk:\n%s", after)
+	}
+}
+
+// The reason DiffRef resolves base itself instead of reusing resolveBase: that
+// helper prefers the CHECKED-OUT branch's upstream. Once a branch has been
+// pushed it has one, so resolveBase would compare that branch against its own
+// remote copy — `git diff origin/x...x`, which is empty — and report a branch
+// full of work as having no changes. PublishPR would then refuse to publish it.
+func TestGitForge_DiffRef_DoesNotDiffAPushedBranchAgainstItself(t *testing.T) {
+	work, _ := setupRepo(t)
+	g := NewGit()
+	ctx := context.Background()
+
+	// A branch with work on it, already pushed, and checked out: it has an
+	// upstream, so resolveBase would return origin/published rather than main.
+	mustGit(t, work, "checkout", "-b", "published", "main")
+	if err := os.WriteFile(filepath.Join(work, "p.txt"), []byte("p\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, work, "add", ".")
+	mustGit(t, work, "commit", "-m", "published work")
+	mustGit(t, work, "push", "-u", "origin", "published")
+
+	got, err := g.DiffRef(ctx, work, "main", "published")
+	if err != nil {
+		t.Fatalf("DiffRef: %v", err)
+	}
+	if !strings.Contains(got, "p.txt") {
+		t.Fatalf("a pushed branch must still diff against its base, not itself; got:\n%s", got)
+	}
+}
+
+func TestGitForge_RefExistsAndIsDirty(t *testing.T) {
+	work, _ := setupRepo(t)
+	g := NewGit()
+	ctx := context.Background()
+
+	if ok, err := g.RefExists(ctx, work, "main"); err != nil || !ok {
+		t.Fatalf("main should exist: ok=%v err=%v", ok, err)
+	}
+	if ok, err := g.RefExists(ctx, work, "no-such-branch"); err != nil || ok {
+		t.Fatalf("missing ref: ok=%v err=%v (a non-resolving ref is an answer, not an error)", ok, err)
+	}
+	if ok, err := g.RefExists(ctx, work, ""); err != nil || ok {
+		t.Fatalf("empty ref: ok=%v err=%v", ok, err)
+	}
+
+	if dirty, err := g.IsDirty(ctx, work); err != nil || dirty {
+		t.Fatalf("fresh clone should be clean: dirty=%v err=%v", dirty, err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "scratch.txt"), []byte("junk\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if dirty, err := g.IsDirty(ctx, work); err != nil || !dirty {
+		t.Fatalf("untracked file should read as dirty: dirty=%v err=%v", dirty, err)
+	}
+}
