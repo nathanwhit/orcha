@@ -73,6 +73,23 @@ type Forge interface {
 	// files changed. Used to attach a worker's changes to its result handoff.
 	// Empty (no error) when there is nothing to show or no base to compare against.
 	Diff(ctx context.Context, workspacePath string) (string, error)
+	// DiffRef returns ref's change relative to base, in the same shape as Diff.
+	// Unlike Diff it ignores the working tree, so it describes a committed branch
+	// rather than whatever happens to be checked out — which is what lets one
+	// checkout publish (and fingerprint) a branch other than its own.
+	DiffRef(ctx context.Context, workspacePath, base, ref string) (string, error)
+	// IsDirty reports whether the workspace has uncommitted changes. Distinct from
+	// HasDiff, which also counts committed branch work: a caller publishing a named
+	// branch needs to know the tree is clean, not that the branch has commits.
+	IsDirty(ctx context.Context, workspacePath string) (bool, error)
+	// RefExists reports whether ref resolves to a commit in the workspace.
+	RefExists(ctx context.Context, workspacePath, ref string) (bool, error)
+	// CheckoutRef switches the workspace to ref. Callers must ensure no other
+	// session is using the checkout.
+	CheckoutRef(ctx context.Context, workspacePath, ref string) error
+	// CurrentBranch returns the branch the workspace has checked out, or "" if
+	// HEAD is detached.
+	CurrentBranch(ctx context.Context, workspacePath string) (string, error)
 	// PushBranch pushes the workspace branch to the repo. force must be
 	// explicitly requested and is recorded with a reason by the caller.
 	PushBranch(ctx context.Context, repo, workspacePath, branch string, force bool) (headSHA string, err error)
@@ -141,6 +158,10 @@ type Fake struct {
 	repos         map[string]bool
 	diffs         map[string]bool     // workspacePath -> has diff
 	diffText      map[string]string   // workspacePath -> Diff() output
+	refDiffText   map[string]string   // workspacePath\x00ref -> DiffRef() output
+	dirty         map[string]bool     // workspacePath -> uncommitted changes
+	refs          map[string]bool     // workspacePath\x00ref -> ref resolves
+	head          map[string]string   // workspacePath -> checked-out branch
 	prs           map[string]*PRState // repo#number -> state
 	openByBranch  map[string]*PRState // repo\x00branch -> open PR (for FindOpenPR)
 	nextNum       int
@@ -149,6 +170,7 @@ type Fake struct {
 	Comments      []CommentRecord
 	Edits         []EditRecord
 	Commits       []CommitRecord
+	Checkouts     []CheckoutRecord
 	incoming      []Comment
 	issueComments []IssueComment        // returned by ListRecentIssueComments
 	issues        map[string]Issue      // key(repo,n) -> issue, for GetIssue
@@ -166,6 +188,11 @@ type PushRecord struct {
 // CommitRecord captures a commit for assertions.
 type CommitRecord struct {
 	WorkspacePath, Message string
+}
+
+// CheckoutRecord captures a CheckoutRef call for assertions.
+type CheckoutRecord struct {
+	WorkspacePath, Ref string
 }
 
 // EditRecord captures a PR title/body edit for assertions.
@@ -188,6 +215,9 @@ func NewFake() *Fake {
 		repos:        map[string]bool{},
 		diffs:        map[string]bool{},
 		diffText:     map[string]string{},
+		refDiffText:  map[string]string{},
+		dirty:        map[string]bool{},
+		refs:         map[string]bool{},
 		prs:          map[string]*PRState{},
 		openByBranch: map[string]*PRState{},
 		issues:       map[string]Issue{},
@@ -240,6 +270,97 @@ func (f *Fake) Diff(_ context.Context, workspacePath string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.diffText[workspacePath], nil
+}
+
+// DiffRef returns the text set for (workspacePath, ref) via SetRefDiff, falling
+// back to the workspace's plain Diff text so a test that only cares about the
+// default publish path needs no extra setup.
+func (f *Fake) DiffRef(_ context.Context, workspacePath, base, ref string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if v, ok := f.refDiffText[workspacePath+"\x00"+ref]; ok {
+		return v, nil
+	}
+	return f.diffText[workspacePath], nil
+}
+
+// SetRefDiff sets the diff text DiffRef reports for a branch in a workspace.
+func (f *Fake) SetRefDiff(workspacePath, ref, diff string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.refDiffText == nil {
+		f.refDiffText = map[string]string{}
+	}
+	f.refDiffText[workspacePath+"\x00"+ref] = diff
+}
+
+func (f *Fake) IsDirty(_ context.Context, workspacePath string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.dirty[workspacePath], nil // default: clean
+}
+
+// SetDirty makes IsDirty report a workspace as having uncommitted changes.
+func (f *Fake) SetDirty(workspacePath string, dirty bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.dirty == nil {
+		f.dirty = map[string]bool{}
+	}
+	f.dirty[workspacePath] = dirty
+}
+
+// RefExists reports refs registered via SetRefExists. Unregistered refs exist by
+// default, matching the Fake's other permissive defaults.
+func (f *Fake) RefExists(_ context.Context, workspacePath, ref string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if v, ok := f.refs[workspacePath+"\x00"+ref]; ok {
+		return v, nil
+	}
+	return true, nil
+}
+
+// SetRefExists controls whether RefExists finds a ref in a workspace.
+func (f *Fake) SetRefExists(workspacePath, ref string, exists bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.refs == nil {
+		f.refs = map[string]bool{}
+	}
+	f.refs[workspacePath+"\x00"+ref] = exists
+}
+
+// CheckoutRef records the switch so tests can assert which branch a reviewer was
+// put on, and moves what CurrentBranch reports.
+func (f *Fake) CheckoutRef(_ context.Context, workspacePath, ref string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Checkouts = append(f.Checkouts, CheckoutRecord{WorkspacePath: workspacePath, Ref: ref})
+	if f.head == nil {
+		f.head = map[string]string{}
+	}
+	f.head[workspacePath] = ref
+	return nil
+}
+
+// CurrentBranch reports the workspace's HEAD. Unless a test moved it (via
+// CheckoutRef or SetCurrentBranch) it reports "", which callers read as "not
+// asserted" rather than a specific branch.
+func (f *Fake) CurrentBranch(_ context.Context, workspacePath string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.head[workspacePath], nil
+}
+
+// SetCurrentBranch sets the branch CurrentBranch reports for a workspace.
+func (f *Fake) SetCurrentBranch(workspacePath, branch string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.head == nil {
+		f.head = map[string]string{}
+	}
+	f.head[workspacePath] = branch
 }
 
 func (f *Fake) CommitAll(_ context.Context, workspacePath, message string) (bool, error) {
